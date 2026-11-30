@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use bitcoin::consensus::{Decodable, Encodable};
 use bitcoin::script::PushBytesBuf;
 use bitcoin::{
     absolute, transaction, Address, Amount, Block, BlockHash, Network, OutPoint, ScriptBuf,
@@ -16,8 +15,6 @@ use bitcoin::{
 };
 use bitcoin_indexer::config::IndexerSettings;
 use bitcoin_indexer::indexer::Indexer;
-use bitcoincore_rpc::json::CreateRawTransactionInput;
-use bitcoincore_rpc::RpcApi;
 use bitcoind::{bitcoind::Bitcoind, config::BitcoindConfig};
 use bitvmx_bitcoin_rpc::{
     bitcoin_client::{BitcoinClient, BitcoinClientApi},
@@ -224,7 +221,7 @@ impl TestNode {
             .get_raw_transaction_info(tx_id)?
             .ok_or_else(|| anyhow::anyhow!("the node does not know {tx_id}"))?;
         let hash = info
-            .blockhash
+            .block_hash
             .ok_or_else(|| anyhow::anyhow!("{tx_id} is not in a block"))?;
 
         Ok(self.client.get_block_header_info(&hash)?.height as BlockHeight)
@@ -256,15 +253,11 @@ impl TestNode {
 
     /// Makes an invalidated block valid again, so the node can switch back to its chain.
     pub fn reconsider(&self, hash: &BlockHash) -> anyhow::Result<()> {
-        Ok(self.client.client.reconsider_block(hash)?)
+        Ok(self.client.reconsider_block(hash)?)
     }
 
     pub fn fresh_address(&self) -> anyhow::Result<Address> {
-        Ok(self
-            .client
-            .client
-            .get_new_address(None, None)?
-            .assume_checked())
+        Ok(self.client.get_wallet_address()?)
     }
 
     /// Funds a fresh wallet address with `sats`, mining one block, and locks the output so the wallet does not
@@ -276,33 +269,20 @@ impl TestNode {
             txid: tx.compute_txid(),
             vout,
         };
-        self.client.client.lock_unspent(&[outpoint])?;
+        self.client.lock_unspent(&outpoint)?;
 
         Ok(outpoint)
     }
 
     /// A signed, not broadcast transaction spending `outpoint` to a fresh wallet address.
     pub fn sign_spend(&self, outpoint: OutPoint, value_out: u64) -> anyhow::Result<Transaction> {
-        let inputs = [CreateRawTransactionInput {
-            txid: outpoint.txid,
-            vout: outpoint.vout,
-            sequence: None,
-        }];
         let mut outputs = HashMap::new();
         outputs.insert(
             self.fresh_address()?.to_string(),
             Amount::from_sat(value_out),
         );
 
-        let raw = self
-            .client
-            .client
-            .create_raw_transaction(&inputs, &outputs, None, None)?;
-
-        let mut encoded = Vec::new();
-        raw.consensus_encode(&mut encoded)?;
-
-        self.sign(&encoded)
+        Ok(self.client.sign_spend(&[outpoint], &outputs, &[])?)
     }
 
     /// A signed, not broadcast transaction spending `outpoint` and paying `outputs`, which is how a transaction
@@ -324,20 +304,7 @@ impl TestNode {
             output: outputs,
         };
 
-        let mut encoded = Vec::new();
-        unsigned.consensus_encode(&mut encoded)?;
-
-        self.sign(&encoded)
-    }
-
-    fn sign(&self, raw: &[u8]) -> anyhow::Result<Transaction> {
-        let signed = self
-            .client
-            .client
-            .sign_raw_transaction_with_wallet(raw, None, None)?;
-        anyhow::ensure!(signed.complete, "signing incomplete: {:?}", signed.errors);
-
-        Ok(Transaction::consensus_decode(&mut &signed.hex[..])?)
+        Ok(self.client.sign_transaction(&unsigned, &[])?)
     }
 
     pub fn broadcast(&self, tx: &Transaction) -> anyhow::Result<Txid> {
